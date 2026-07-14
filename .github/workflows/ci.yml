@@ -28,6 +28,7 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - run: node --check scripts/generate-latest-json.mjs
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: cargo test --manifest-path src-tauri/Cargo.toml

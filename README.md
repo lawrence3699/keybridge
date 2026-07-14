@@ -57,7 +57,7 @@ Anthropic 官方不支持通过 gateway 将 Claude Code 路由到非 Claude 模�
 
 请从 [GitHub Releases](https://github.com/lawrence3699/keybridge/releases) 下载：
 
-- macOS Apple Silicon / Intel：DMG
+- macOS Apple Silicon / Intel：Universal DMG
 - Windows x64：NSIS Setup EXE
 
 ### 暂无商业代码签名
@@ -106,10 +106,9 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 `.github/workflows/release.yml` 在 `v*` 标签上构建：
 
-- macOS aarch64 DMG 与 updater artifact
-- macOS x86_64 DMG 与 updater artifact
+- macOS Universal DMG 与签名 updater archive
 - Windows x64 NSIS installer 与 updater artifact
-- `latest.json` 和 updater 签名
+- 汇总生成的 `latest.json`、`SHA256SUMS.txt` 和 updater 签名
 
 更新私钥不在仓库中。维护者需要配置 GitHub Actions Secret：
 
