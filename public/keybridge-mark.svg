@@ -1,0 +1,28 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="72" y1="52" x2="438" y2="466" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1D2C52"/>
+      <stop offset="0.48" stop-color="#176A76"/>
+      <stop offset="1" stop-color="#37B68B"/>
+    </linearGradient>
+    <linearGradient id="bridge" x1="104" y1="188" x2="400" y2="342" gradientUnits="userSpaceOnUse">
+      <stop stop-color="white" stop-opacity="0.98"/>
+      <stop offset="1" stop-color="#D8FFF0" stop-opacity="0.9"/>
+    </linearGradient>
+    <clipPath id="icon-clip">
+      <rect x="28" y="28" width="456" height="456" rx="128"/>
+    </clipPath>
+  </defs>
+  <rect x="28" y="28" width="456" height="456" rx="128" fill="url(#bg)"/>
+  <g clip-path="url(#icon-clip)">
+    <circle cx="408" cy="108" r="48" fill="white" fill-opacity="0.08"/>
+    <circle cx="104" cy="410" r="68" fill="white" fill-opacity="0.06"/>
+  </g>
+  <g fill="none">
+    <path d="M104 306C136 237 184 202 248 202C312 202 360 237 392 306" stroke="url(#bridge)" stroke-width="42" stroke-linecap="round"/>
+    <path d="M118 324H378" stroke="url(#bridge)" stroke-width="34" stroke-linecap="round"/>
+    <path d="M174 286V340M322 286V340" stroke="url(#bridge)" stroke-width="26" stroke-linecap="round"/>
+    <circle cx="392" cy="306" r="35" fill="#DFFFF3"/>
+    <circle cx="392" cy="306" r="13" fill="#237B76"/>
+  </g>
+</svg>
