@@ -1,0 +1,264 @@
+use std::{env, fs, path::PathBuf};
+
+use directories::BaseDirs;
+use toml_edit::{table, value, DocumentMut, Item};
+
+use crate::{
+    error::{KeyBridgeError, Result},
+    remotecfg::RemoteConfig,
+    writers::{atomic_write, backup_file, restrict_permissions, WriteReport},
+};
+
+const PROVIDER_ID: &str = "keybridge";
+
+pub fn config_path() -> Result<PathBuf> {
+    let home = env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| BaseDirs::new().map(|base| base.home_dir().join(".codex")))
+        .ok_or_else(|| KeyBridgeError::Message("无法确定用户目录".to_string()))?;
+    Ok(home.join("config.toml"))
+}
+
+pub fn configure(secret: &str, config: &RemoteConfig) -> Result<WriteReport> {
+    let path = config_path()?;
+    write_provider(&path, secret, config)
+}
+
+/// Point Codex back to its built-in provider and drop the
+/// [model_providers.keybridge] table; everything else is preserved.
+pub fn unconfigure() -> Result<WriteReport> {
+    let path = config_path()?;
+    if !path.exists() {
+        return Ok(WriteReport {
+            path: path.display().to_string(),
+            backup_path: None,
+            recreated: false,
+        });
+    }
+    let (mut document, recreated) = read_document(&path)?;
+    let backup = backup_file(&path)?;
+    let is_ours = document
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .map(|provider| provider == PROVIDER_ID)
+        .unwrap_or(false);
+    if is_ours {
+        document.remove("model_provider");
+        document.remove("model");
+    }
+    if let Some(providers) = document
+        .get_mut("model_providers")
+        .and_then(Item::as_table_mut)
+    {
+        providers.remove(PROVIDER_ID);
+    }
+    atomic_write(&path, &document.to_string())?;
+    Ok(WriteReport {
+        path: path.display().to_string(),
+        backup_path: backup.map(|p| p.display().to_string()),
+        recreated,
+    })
+}
+
+pub fn is_configured() -> bool {
+    let Ok(path) = config_path() else {
+        return false;
+    };
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| {
+            text.trim_start_matches('\u{feff}')
+                .parse::<DocumentMut>()
+                .ok()
+        })
+        .and_then(|document| {
+            document
+                .get("model_provider")
+                .and_then(Item::as_str)
+                .map(|provider| provider == PROVIDER_ID)
+        })
+        .unwrap_or(false)
+}
+
+fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result<WriteReport> {
+    let (mut document, recreated) = read_document(path)?;
+    // Don't back up a file KeyBridge itself wrote — keep the newest backup
+    // equal to the last pre-KeyBridge state so revert restores the original.
+    let backup = if is_managed(&document) {
+        None
+    } else {
+        backup_file(path)?
+    };
+
+    document["model"] = value(config.codex_model.as_str());
+    document["model_provider"] = value(PROVIDER_ID);
+    // Clean up a stray root-level key written by earlier builds.
+    document.remove("supports_websockets");
+
+    if document.get("model_providers").is_none() {
+        document["model_providers"] = table();
+    }
+    let providers = document["model_providers"].as_table_mut().ok_or_else(|| {
+        KeyBridgeError::Message("config.toml 中 model_providers 不是表".to_string())
+    })?;
+    providers.set_implicit(true);
+    if providers.get(PROVIDER_ID).is_none() {
+        providers.insert(PROVIDER_ID, table());
+    }
+    let provider = providers[PROVIDER_ID]
+        .as_table_mut()
+        .ok_or_else(|| KeyBridgeError::Message("provider 条目格式异常".to_string()))?;
+    provider["name"] = value(PROVIDER_ID);
+    provider["base_url"] = value(format!("{}/v1", config.relay_base_url));
+    provider["wire_api"] = value("responses");
+    // The relay's upstream pool has websockets disabled.
+    provider["supports_websockets"] = value(false);
+    // Must stay false/absent: true forces Codex's ChatGPT login screen even
+    // though the bearer below already authenticates against the relay.
+    provider.remove("requires_openai_auth");
+    provider["experimental_bearer_token"] = value(secret);
+
+    atomic_write(path, &document.to_string())?;
+    restrict_permissions(path);
+    Ok(WriteReport {
+        path: path.display().to_string(),
+        backup_path: backup.map(|p| p.display().to_string()),
+        recreated,
+    })
+}
+
+fn is_managed(document: &DocumentMut) -> bool {
+    document
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .map(|providers| providers.contains_key(PROVIDER_ID))
+        .unwrap_or(false)
+}
+
+/// A corrupt config.toml is backed up by the caller and rebuilt from scratch
+/// rather than crashing the flow. A UTF-8 BOM is not corruption.
+fn read_document(path: &PathBuf) -> Result<(DocumentMut, bool)> {
+    if !path.exists() {
+        return Ok((DocumentMut::new(), false));
+    }
+    let text = fs::read_to_string(path)?;
+    match text.trim_start_matches('\u{feff}').parse::<DocumentMut>() {
+        Ok(document) => Ok((document, false)),
+        Err(_) => Ok((DocumentMut::new(), true)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writers::restore_latest_backup;
+
+    fn sample_config() -> RemoteConfig {
+        RemoteConfig::default()
+    }
+
+    const EXISTING: &str = r#"# user comment survives
+model = "gpt-5.6-sol"
+model_provider = "cliproxyapi"
+
+[model_providers.cliproxyapi]
+name = "cliproxyapi"
+base_url = "http://127.0.0.1:18317/v1"
+wire_api = "responses"
+
+[projects."/Users/jason/work"]
+trust_level = "trusted"
+
+[mcp_servers.slack]
+command = "slack-mcp"
+
+[features]
+shell_tool = true
+"#;
+
+    #[test]
+    fn upsert_preserves_projects_mcp_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        write_provider(&path, "sk-cpa-test1234", &sample_config()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let document: DocumentMut = text.parse().unwrap();
+
+        assert!(text.contains("# user comment survives"));
+        assert_eq!(
+            document["projects"]["/Users/jason/work"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            document["mcp_servers"]["slack"]["command"].as_str(),
+            Some("slack-mcp")
+        );
+        assert_eq!(document["features"]["shell_tool"].as_bool(), Some(true));
+        assert_eq!(document["model_provider"].as_str(), Some(PROVIDER_ID));
+        assert!(document.get("supports_websockets").is_none());
+        assert_eq!(
+            document["model_providers"][PROVIDER_ID]["supports_websockets"].as_bool(),
+            Some(false)
+        );
+        assert!(document["model_providers"][PROVIDER_ID]
+            .get("requires_openai_auth")
+            .is_none());
+        assert_eq!(
+            document["model_providers"][PROVIDER_ID]["base_url"].as_str(),
+            Some("https://quota-cpa.codeprism.tech/v1")
+        );
+        assert_eq!(
+            document["model_providers"]["cliproxyapi"]["name"].as_str(),
+            Some("cliproxyapi")
+        );
+    }
+
+    #[test]
+    fn corrupt_toml_is_backed_up_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "model = [unclosed").unwrap();
+
+        let report = write_provider(&path, "sk-cpa-x", &sample_config()).unwrap();
+        assert!(report.recreated);
+        assert!(report.backup_path.is_some());
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(document["model_provider"].as_str(), Some(PROVIDER_ID));
+    }
+
+    #[test]
+    fn missing_file_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        let report = write_provider(&path, "sk-cpa-x", &sample_config()).unwrap();
+        assert!(!report.recreated);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn revert_restores_previous_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        write_provider(&path, "sk-cpa-test1234", &sample_config()).unwrap();
+        restore_latest_backup(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), EXISTING);
+    }
+
+    #[test]
+    fn idempotent_reconfigure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        write_provider(&path, "sk-cpa-same", &sample_config()).unwrap();
+        let first = fs::read_to_string(&path).unwrap();
+        write_provider(&path, "sk-cpa-same", &sample_config()).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+        assert_eq!(first, second);
+    }
+}

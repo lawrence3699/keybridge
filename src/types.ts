@@ -1,66 +1,61 @@
-export type ProviderKind = "open_ai" | "anthropic" | "open_ai_compatible";
+export type KeyKind = "cpa_relay" | "anthropic" | "open_ai_like" | "generic";
 
-export interface ValidationSnapshot {
-  ok: boolean;
-  message: string;
-  checkedAt: string;
-  latencyMs?: number;
+export interface Candidate {
+  value: string;
+  kind: KeyKind;
+  confidence: number;
 }
 
-export interface ProviderProfile {
-  id: string;
-  label: string;
-  kind: ProviderKind;
-  baseUrl: string;
-  model: string;
-  keyHint: string;
-  createdAt: string;
-  updatedAt: string;
-  lastValidation?: ValidationSnapshot;
+export interface KeyExtraction {
+  key: string | null;
+  kind: KeyKind | null;
+  confidence: number;
+  candidates: Candidate[];
 }
 
-export interface IntegrationStatus {
-  id: "codex" | "claude_code" | "cursor";
-  name: string;
-  detected: boolean;
-  executable?: string;
-  mode: string;
-  detail: string;
-  automationLevel: "full" | "assisted";
-  configuredProfileId?: string;
+export interface RemoteConfig {
+  relayBaseUrl: string;
+  codexModel: string;
+  claudeOpusModel: string;
+  claudeSonnetModel: string;
+  claudeHaikuModel: string;
+  minAppVersion: string | null;
+  notice: string | null;
 }
 
-export interface GatewayStatus {
-  running: boolean;
-  address: string;
-  activeProfileId?: string;
-}
-
-export interface DashboardState {
-  profiles: ProviderProfile[];
-  integrations: IntegrationStatus[];
-  gateway: GatewayStatus;
+export interface ToolStatus {
+  id: "claude" | "codex";
+  installed: boolean;
+  configured: boolean;
+  hasBackup: boolean;
   configPath: string;
 }
 
-export interface ActionResult {
-  success: boolean;
-  message: string;
-  backupPath?: string;
-  manualStep?: string;
+export interface AppSnapshot {
+  config: RemoteConfig;
+  keyHint: string | null;
+  tools: ToolStatus[];
+  appVersion: string;
+  relayOverridden: boolean;
 }
 
-export interface ProfileInput {
-  id?: string;
-  label: string;
-  kind: ProviderKind;
-  baseUrl?: string;
-  model: string;
-  apiKey?: string;
+export interface WriteReport {
+  path: string;
+  backupPath: string | null;
+  recreated: boolean;
 }
 
-export interface ValidationResult {
-  ok: boolean;
-  message: string;
+export type ValidationState = "ok" | "rejected" | "offline";
+
+export interface ValidateResult {
+  state: ValidationState;
+  httpStatus: number | null;
+  modelCount: number | null;
   latencyMs: number;
+}
+
+export interface SetupReport {
+  claude: WriteReport;
+  codex: WriteReport;
+  validation: ValidateResult | null;
 }
