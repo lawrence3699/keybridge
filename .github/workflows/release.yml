@@ -14,20 +14,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - id: release
+        name: Validate release version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          package_version="$(node -p "require('./package.json').version")"
+          tag="v${version}"
+
+          if [[ "$package_version" != "$version" ]]; then
+            echo "package.json version $package_version does not match Tauri version $version." >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" != "$tag" ]]; then
+            echo "Tag $REF_NAME does not match package version $version." >&2
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg
           - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            args: --bundles nsis
+            targets: x86_64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc --bundles nsis
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
@@ -37,7 +67,7 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -53,7 +83,57 @@ jobs:
           releaseBody: See CHANGELOG.md for release notes. macOS and Windows builds are not commercially code-signed yet; read the installation warning in README before running them.
           releaseDraft: true
           prerelease: false
-          uploadUpdaterJson: true
+          uploadUpdaterJson: false
           uploadUpdaterSignatures: true
-          updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
+
+  finalize:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Download draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir release-assets
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir release-assets
+      - name: Generate updater metadata and checksums
+        env:
+          RELEASE_NOTES: See CHANGELOG.md for release notes. macOS and Windows builds are not commercially code-signed yet; read the installation warning in README before running them.
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          node scripts/generate-latest-json.mjs \
+            --assets-dir release-assets \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG"
+      - name: Upload updater metadata and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            release-assets/latest.json \
+            release-assets/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+      - name: Verify uploaded metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+          mkdir uploaded-metadata
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern latest.json \
+            --pattern SHA256SUMS.txt \
+            --dir uploaded-metadata
+          cmp release-assets/latest.json uploaded-metadata/latest.json
+          cmp release-assets/SHA256SUMS.txt uploaded-metadata/SHA256SUMS.txt
