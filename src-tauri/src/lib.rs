@@ -20,6 +20,7 @@ pub fn run() {
             commands::revert_tool,
             commands::remove_key,
             commands::set_relay_override,
+            commands::set_advanced,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

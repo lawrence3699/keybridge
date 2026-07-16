@@ -31,12 +31,23 @@ export interface ToolStatus {
   configPath: string;
 }
 
+export interface AdvancedState {
+  hideAttribution: boolean;
+  teammates: boolean;
+  toolSearch: boolean;
+  maxThinking: boolean;
+  disableAutoUpdate: boolean;
+}
+
+export type AdvancedId = keyof AdvancedState;
+
 export interface AppSnapshot {
   config: RemoteConfig;
   keyHint: string | null;
   tools: ToolStatus[];
   appVersion: string;
   relayOverridden: boolean;
+  advanced: AdvancedState;
 }
 
 export interface WriteReport {

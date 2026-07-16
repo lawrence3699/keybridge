@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
   CircleAlert,
   KeyRound,
   LoaderCircle,
@@ -11,7 +12,14 @@ import {
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { api } from "./api";
-import type { AppSnapshot, KeyExtraction, SetupReport, ValidateResult } from "./types";
+import type {
+  AdvancedId,
+  AdvancedState,
+  AppSnapshot,
+  KeyExtraction,
+  SetupReport,
+  ValidateResult,
+} from "./types";
 import "./App.css";
 
 type Lang = "zh" | "en";
@@ -24,7 +32,11 @@ type Strings = Record<
   | "language" | "updates" | "checkUpdates" | "upToDate" | "updating"
   | "removeKey" | "removed" | "apiKey" | "subscription" | "soon"
   | "configured" | "saved" | "checking" | "recheck" | "recreatedNotice"
-  | "loadFailed" | "noKeySaved" | "noBackup" | "httpsRequired" | "failed",
+  | "loadFailed" | "noKeySaved" | "noBackup" | "httpsRequired" | "failed"
+  | "advanced" | "advHideAttribution" | "advTeammates" | "advToolSearch"
+  | "advMaxThinking" | "advDisableAutoUpdate"
+  | "advHideAttributionTip" | "advTeammatesTip" | "advToolSearchTip"
+  | "advMaxThinkingTip" | "advDisableAutoUpdateTip",
   string
 >;
 
@@ -66,6 +78,17 @@ const STRINGS: Record<Lang, Strings> = {
     noBackup: "没有可用的备份",
     httpsRequired: "地址必须以 https:// 开头",
     failed: "操作失败",
+    advanced: "高级",
+    advHideAttribution: "隐藏 AI 署名",
+    advTeammates: "Teammates 模式",
+    advToolSearch: "启用 Tool Search",
+    advMaxThinking: "最大强度思考",
+    advDisableAutoUpdate: "禁用自动升级",
+    advHideAttributionTip: "提交与 PR 不再附带 Co-Authored-By: Claude 署名",
+    advTeammatesTip: "开启 Claude Code 实验性 Agent Teams（多智能体协作）",
+    advToolSearchTip: "启用 MCP 工具按需搜索；走中转时默认关闭，开它才生效",
+    advMaxThinkingTip: "把思考强度固定到最高档 xhigh（同时应用到 Codex）",
+    advDisableAutoUpdateTip: "关闭 Claude Code 与 Codex 的自动升级检查",
   },
   en: {
     paste: "Paste API Key",
@@ -104,8 +127,27 @@ const STRINGS: Record<Lang, Strings> = {
     noBackup: "No backup available",
     httpsRequired: "URL must start with https://",
     failed: "Something went wrong",
+    advanced: "Advanced",
+    advHideAttribution: "Hide AI attribution",
+    advTeammates: "Teammates",
+    advToolSearch: "Enable Tool Search",
+    advMaxThinking: "Max thinking effort",
+    advDisableAutoUpdate: "Disable auto-update",
+    advHideAttributionTip: "Drop the Co-Authored-By: Claude byline from commits and PRs",
+    advTeammatesTip: "Turn on Claude Code's experimental agent teams",
+    advToolSearchTip: "Enable on-demand MCP tool search (off by default via a relay)",
+    advMaxThinkingTip: "Pin reasoning effort to the highest tier, xhigh (also applied to Codex)",
+    advDisableAutoUpdateTip: "Stop Claude Code and Codex from auto-checking for updates",
   },
 };
+
+const ADVANCED_ROWS: Array<{ id: AdvancedId; label: keyof Strings; tip: keyof Strings }> = [
+  { id: "hideAttribution", label: "advHideAttribution", tip: "advHideAttributionTip" },
+  { id: "teammates", label: "advTeammates", tip: "advTeammatesTip" },
+  { id: "toolSearch", label: "advToolSearch", tip: "advToolSearchTip" },
+  { id: "maxThinking", label: "advMaxThinking", tip: "advMaxThinkingTip" },
+  { id: "disableAutoUpdate", label: "advDisableAutoUpdate", tip: "advDisableAutoUpdateTip" },
+];
 
 // Backend errors arrive as fixed Chinese strings; map them to the UI locale.
 const ERROR_KEYS: Record<string, keyof Strings> = {
@@ -543,6 +585,27 @@ function SettingsDrawer({
 }) {
   const [relay, setRelay] = useState(snapshot.config.relayBaseUrl);
   const [updating, setUpdating] = useState(false);
+  const [advanced, setAdvanced] = useState<AdvancedState>(snapshot.advanced);
+  const [advancedOpen, setAdvancedOpen] = useState(
+    () => Object.values(snapshot.advanced).some(Boolean),
+  );
+  const [pending, setPending] = useState<AdvancedId>();
+
+  async function toggleAdvanced(id: AdvancedId) {
+    const next = !advanced[id];
+    setPending(id);
+    setAdvanced((current) => ({ ...current, [id]: next })); // optimistic
+    try {
+      setAdvanced(await api.setAdvanced(id, next));
+      onChanged(); // keep the parent snapshot in sync for the next drawer open
+    } catch (error) {
+      // On failure the backend rolls its own writes back, so mirror that here.
+      setAdvanced((current) => ({ ...current, [id]: !next }));
+      notify({ tone: "bad", message: errText(error) });
+    } finally {
+      setPending(undefined);
+    }
+  }
 
   async function saveRelay() {
     try {
@@ -645,6 +708,36 @@ function SettingsDrawer({
               {t.checkUpdates}
             </button>
           </div>
+        </div>
+
+        <div className="setting advanced">
+          <button
+            className="advanced-head"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((open) => !open)}
+          >
+            <span>{t.advanced}</span>
+            <ChevronDown size={15} className={advancedOpen ? "chev open" : "chev"} />
+          </button>
+          {advancedOpen && (
+            <div className="advanced-body">
+              {ADVANCED_ROWS.map((row) => (
+                <div className="toggle-row" key={row.id} title={t[row.tip]}>
+                  <span>{t[row.label]}</span>
+                  <button
+                    role="switch"
+                    aria-checked={advanced[row.id]}
+                    aria-label={t[row.label]}
+                    className={`switch ${advanced[row.id] ? "on" : ""}`}
+                    disabled={pending === row.id}
+                    onClick={() => void toggleAdvanced(row.id)}
+                  >
+                    <span className="knob" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="setting">

@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AdvancedId,
+  AdvancedState,
   AppSnapshot,
   KeyExtraction,
   SetupReport,
@@ -35,8 +37,15 @@ const previewSnapshot: AppSnapshot = {
       configPath: "~/.codex/config.toml",
     },
   ],
-  appVersion: "0.2.0",
+  appVersion: "0.3.0",
   relayOverridden: false,
+  advanced: {
+    hideAttribution: false,
+    teammates: false,
+    toolSearch: false,
+    maxThinking: false,
+    disableAutoUpdate: false,
+  },
 };
 
 function previewParse(text: string): KeyExtraction {
@@ -62,4 +71,6 @@ export const api = {
   removeKey: () => invoke<void>("remove_key"),
   setRelayOverride: (url: string | null) =>
     invoke<void>("set_relay_override", { url }),
+  setAdvanced: (id: AdvancedId, enabled: boolean) =>
+    invoke<AdvancedState>("set_advanced", { id, enabled }),
 };

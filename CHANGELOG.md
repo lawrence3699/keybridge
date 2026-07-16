@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 - 2026-07-16
+
+- Added an "Advanced" section in Settings with five power-user toggles that write Claude Code / Codex config directly: hide AI attribution, Teammates mode, enable Tool Search, max thinking effort, disable auto-update.
+- Max effort and disable-auto-update also apply to Codex (`model_reasoning_effort`, `check_for_update_on_startup`).
+- Toggles are independent of the API key, merge-not-clobber, back up once, and turning a toggle off removes the key (reverts to the tool's default).
+
 ## 0.2.0 - 2026-07-15
 
 - Complete redesign: paste-first single flow, Claude-style warm minimal UI, bilingual zh/en.

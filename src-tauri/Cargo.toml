@@ -1,6 +1,6 @@
 [package]
 name = "keybridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Paste an API key once and your coding tools are configured"
 authors = ["KeyBridge Contributors"]
 edition = "2021"

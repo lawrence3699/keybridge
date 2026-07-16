@@ -7,7 +7,11 @@ use crate::{
     remotecfg::{self, RemoteConfig},
     tools::{self, ToolStatus},
     validate::{self, ValidateResult},
-    writers::{self, claude, codex, WriteReport},
+    writers::{
+        self,
+        claude::{self, AdvancedState},
+        codex, WriteReport,
+    },
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -18,6 +22,7 @@ pub struct AppSnapshot {
     pub tools: Vec<ToolStatus>,
     pub app_version: String,
     pub relay_overridden: bool,
+    pub advanced: AdvancedState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,7 +48,28 @@ pub async fn get_snapshot(app: tauri::AppHandle) -> Result<AppSnapshot> {
         key_hint,
         app_version: app.package_info().version.to_string(),
         relay_overridden: remotecfg::load_override().is_some(),
+        advanced: claude::read_advanced(),
     })
+}
+
+/// Toggle one advanced power-user setting. The five toggles all write Claude
+/// Code's settings.json; two of them mirror onto Codex. Returns the fresh
+/// state so the UI can render without a full snapshot refetch.
+#[tauri::command]
+pub fn set_advanced(id: String, enabled: bool) -> Result<AdvancedState> {
+    claude::apply_advanced(&id, enabled)?;
+    let mirror = match id.as_str() {
+        "maxThinking" => Some(codex::set_reasoning_effort(enabled)),
+        "disableAutoUpdate" => Some(codex::set_auto_update_disabled(enabled)),
+        _ => None,
+    };
+    // Keep the two tools consistent: if the Codex mirror fails, roll the
+    // Claude write back so on-disk state matches the UI's rollback.
+    if let Some(Err(error)) = mirror {
+        let _ = claude::apply_advanced(&id, !enabled);
+        return Err(error);
+    }
+    Ok(claude::read_advanced())
 }
 
 /// Set (or clear, with None/empty) a manual relay address, then re-apply the

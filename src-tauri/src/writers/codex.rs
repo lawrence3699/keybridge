@@ -6,7 +6,7 @@ use toml_edit::{table, value, DocumentMut, Item};
 use crate::{
     error::{KeyBridgeError, Result},
     remotecfg::RemoteConfig,
-    writers::{atomic_write, backup_file, restrict_permissions, WriteReport},
+    writers::{atomic_write, backup_file, has_backup, restrict_permissions, WriteReport},
 };
 
 const PROVIDER_ID: &str = "keybridge";
@@ -61,6 +61,65 @@ pub fn unconfigure() -> Result<WriteReport> {
     })
 }
 
+/// Mirror of Claude Code's "max effort" toggle onto Codex.
+pub fn set_reasoning_effort(enabled: bool) -> Result<WriteReport> {
+    let path = config_path()?;
+    set_root_key(
+        &path,
+        "model_reasoning_effort",
+        enabled.then(|| value("xhigh")),
+    )
+}
+
+/// Mirror of "disable auto-update": Codex only checks on startup, so setting
+/// `check_for_update_on_startup = false` is the equivalent.
+pub fn set_auto_update_disabled(disabled: bool) -> Result<WriteReport> {
+    let path = config_path()?;
+    set_root_key(
+        &path,
+        "check_for_update_on_startup",
+        disabled.then(|| value(false)),
+    )
+}
+
+/// Set (Some) or remove (None) a top-level key, preserving everything else.
+/// Backs up once, on the first KeyBridge touch, capturing the user's own
+/// pre-KeyBridge config (which may already contain a user-set value).
+fn set_root_key(
+    path: &PathBuf,
+    key: &str,
+    new_value: Option<toml_edit::Item>,
+) -> Result<WriteReport> {
+    // Removing a key from a file that doesn't exist is a no-op — don't
+    // conjure ~/.codex/config.toml just to strip a key that isn't there.
+    if new_value.is_none() && !path.exists() {
+        return Ok(WriteReport {
+            path: path.display().to_string(),
+            backup_path: None,
+            recreated: false,
+        });
+    }
+    let (mut document, recreated) = read_document(path)?;
+    let backup = if has_backup(path) {
+        None
+    } else {
+        backup_file(path)?
+    };
+    match new_value {
+        Some(item) => document[key] = item,
+        None => {
+            document.remove(key);
+        }
+    }
+    atomic_write(path, &document.to_string())?;
+    restrict_permissions(path);
+    Ok(WriteReport {
+        path: path.display().to_string(),
+        backup_path: backup.map(|p| p.display().to_string()),
+        recreated,
+    })
+}
+
 pub fn is_configured() -> bool {
     let Ok(path) = config_path() else {
         return false;
@@ -83,9 +142,9 @@ pub fn is_configured() -> bool {
 
 fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result<WriteReport> {
     let (mut document, recreated) = read_document(path)?;
-    // Don't back up a file KeyBridge itself wrote — keep the newest backup
-    // equal to the last pre-KeyBridge state so revert restores the original.
-    let backup = if is_managed(&document) {
+    // Back up once, on the first KeyBridge touch, so the pristine pre-KeyBridge
+    // config stays at the head of the backup chain and revert restores it.
+    let backup = if has_backup(path) {
         None
     } else {
         backup_file(path)?
@@ -126,14 +185,6 @@ fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result
         backup_path: backup.map(|p| p.display().to_string()),
         recreated,
     })
-}
-
-fn is_managed(document: &DocumentMut) -> bool {
-    document
-        .get("model_providers")
-        .and_then(Item::as_table)
-        .map(|providers| providers.contains_key(PROVIDER_ID))
-        .unwrap_or(false)
 }
 
 /// A corrupt config.toml is backed up by the caller and rebuilt from scratch
@@ -260,5 +311,82 @@ shell_tool = true
         write_provider(&path, "sk-cpa-same", &sample_config()).unwrap();
         let second = fs::read_to_string(&path).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn reasoning_effort_set_and_remove_preserves_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        set_root_key(&path, "model_reasoning_effort", Some(value("xhigh"))).unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(document["model_reasoning_effort"].as_str(), Some("xhigh"));
+        // Existing provider/projects/comments preserved.
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("# user comment survives"));
+        assert_eq!(
+            document["projects"]["/Users/jason/work"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+
+        set_root_key(&path, "model_reasoning_effort", None).unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(document.get("model_reasoning_effort").is_none());
+        assert_eq!(document["model"].as_str(), Some("gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn auto_update_disabled_writes_bool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        set_root_key(&path, "check_for_update_on_startup", Some(value(false))).unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(
+            document["check_for_update_on_startup"].as_bool(),
+            Some(false)
+        );
+
+        set_root_key(&path, "check_for_update_on_startup", None).unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(document.get("check_for_update_on_startup").is_none());
+    }
+
+    #[test]
+    fn advanced_backs_up_pristine_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        let first = set_root_key(&path, "model_reasoning_effort", Some(value("xhigh"))).unwrap();
+        assert!(first.backup_path.is_some());
+        let second =
+            set_root_key(&path, "check_for_update_on_startup", Some(value(false))).unwrap();
+        assert!(second.backup_path.is_none());
+    }
+
+    #[test]
+    fn advanced_backs_up_user_authored_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // A user who set model_reasoning_effort themselves, no keybridge provider.
+        fs::write(&path, "model_reasoning_effort = \"high\"\n").unwrap();
+
+        let report = set_root_key(&path, "model_reasoning_effort", Some(value("xhigh"))).unwrap();
+        assert!(report.backup_path.is_some(), "must back up user's own value");
+        restore_latest_backup(&path).unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(document["model_reasoning_effort"].as_str(), Some("high"));
+    }
+
+    #[test]
+    fn remove_on_missing_file_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let report = set_root_key(&path, "model_reasoning_effort", None).unwrap();
+        assert!(report.backup_path.is_none());
+        assert!(!path.exists(), "must not conjure config.toml just to remove a key");
     }
 }
