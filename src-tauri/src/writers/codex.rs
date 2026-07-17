@@ -20,9 +20,44 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(home.join("config.toml"))
 }
 
+/// Relay mode: point Codex at the KeyBridge relay.
 pub fn configure(secret: &str, config: &RemoteConfig) -> Result<WriteReport> {
     let path = config_path()?;
-    write_provider(&path, secret, config)
+    write_provider(
+        &path,
+        secret,
+        &config.relay_base_url,
+        &config.codex_model,
+        "KeyBridge",
+    )
+}
+
+/// Third-party mode: point Codex at an arbitrary OpenAI-compatible provider.
+/// `base_host_root` has no `/v1` (added here); `name` is cosmetic.
+pub fn configure_provider(
+    secret: &str,
+    base_host_root: &str,
+    model: &str,
+    name: &str,
+) -> Result<WriteReport> {
+    let path = config_path()?;
+    write_provider(&path, secret, base_host_root, model, name)
+}
+
+/// Read back the base URL KeyBridge wrote for Codex, as host-root (no `/v1`),
+/// so validation and the snapshot know which endpoint is active.
+pub fn configured_base_url() -> Option<String> {
+    let path = config_path().ok()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let document = text.trim_start_matches('\u{feff}').parse::<DocumentMut>().ok()?;
+    let base = document
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get(PROVIDER_ID))
+        .and_then(Item::as_table)
+        .and_then(|provider| provider.get("base_url"))
+        .and_then(Item::as_str)?;
+    Some(crate::remotecfg::normalize_base_url(base))
 }
 
 /// Point Codex back to its built-in provider and drop the
@@ -140,7 +175,13 @@ pub fn is_configured() -> bool {
         .unwrap_or(false)
 }
 
-fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result<WriteReport> {
+fn write_provider(
+    path: &PathBuf,
+    secret: &str,
+    base_host_root: &str,
+    model: &str,
+    name: &str,
+) -> Result<WriteReport> {
     let (mut document, recreated) = read_document(path)?;
     // Back up once, on the first KeyBridge touch, so the pristine pre-KeyBridge
     // config stays at the head of the backup chain and revert restores it.
@@ -150,7 +191,7 @@ fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result
         backup_file(path)?
     };
 
-    document["model"] = value(config.codex_model.as_str());
+    document["model"] = value(model);
     document["model_provider"] = value(PROVIDER_ID);
     // Clean up a stray root-level key written by earlier builds.
     document.remove("supports_websockets");
@@ -168,8 +209,8 @@ fn write_provider(path: &PathBuf, secret: &str, config: &RemoteConfig) -> Result
     let provider = providers[PROVIDER_ID]
         .as_table_mut()
         .ok_or_else(|| KeyBridgeError::Message("provider 条目格式异常".to_string()))?;
-    provider["name"] = value(PROVIDER_ID);
-    provider["base_url"] = value(format!("{}/v1", config.relay_base_url));
+    provider["name"] = value(name);
+    provider["base_url"] = value(format!("{}/v1", base_host_root.trim_end_matches('/')));
     provider["wire_api"] = value("responses");
     // The relay's upstream pool has websockets disabled.
     provider["supports_websockets"] = value(false);
@@ -205,8 +246,16 @@ mod tests {
     use super::*;
     use crate::writers::restore_latest_backup;
 
-    fn sample_config() -> RemoteConfig {
-        RemoteConfig::default()
+    // Relay-mode write with the default relay values.
+    fn wp(path: &PathBuf, secret: &str) -> WriteReport {
+        write_provider(
+            path,
+            secret,
+            "https://quota-cpa.codeprism.tech",
+            "gpt-5.6-sol",
+            "KeyBridge",
+        )
+        .unwrap()
     }
 
     const EXISTING: &str = r#"# user comment survives
@@ -234,7 +283,7 @@ shell_tool = true
         let path = dir.path().join("config.toml");
         fs::write(&path, EXISTING).unwrap();
 
-        write_provider(&path, "sk-cpa-test1234", &sample_config()).unwrap();
+        wp(&path, "sk-cpa-test1234");
         let text = fs::read_to_string(&path).unwrap();
         let document: DocumentMut = text.parse().unwrap();
 
@@ -273,7 +322,7 @@ shell_tool = true
         let path = dir.path().join("config.toml");
         fs::write(&path, "model = [unclosed").unwrap();
 
-        let report = write_provider(&path, "sk-cpa-x", &sample_config()).unwrap();
+        let report = wp(&path, "sk-cpa-x");
         assert!(report.recreated);
         assert!(report.backup_path.is_some());
         let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
@@ -284,7 +333,7 @@ shell_tool = true
     fn missing_file_is_created() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
-        let report = write_provider(&path, "sk-cpa-x", &sample_config()).unwrap();
+        let report = wp(&path, "sk-cpa-x");
         assert!(!report.recreated);
         assert!(path.exists());
     }
@@ -295,7 +344,7 @@ shell_tool = true
         let path = dir.path().join("config.toml");
         fs::write(&path, EXISTING).unwrap();
 
-        write_provider(&path, "sk-cpa-test1234", &sample_config()).unwrap();
+        wp(&path, "sk-cpa-test1234");
         restore_latest_backup(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), EXISTING);
     }
@@ -306,11 +355,67 @@ shell_tool = true
         let path = dir.path().join("config.toml");
         fs::write(&path, EXISTING).unwrap();
 
-        write_provider(&path, "sk-cpa-same", &sample_config()).unwrap();
+        wp(&path, "sk-cpa-same");
         let first = fs::read_to_string(&path).unwrap();
-        write_provider(&path, "sk-cpa-same", &sample_config()).unwrap();
+        wp(&path, "sk-cpa-same");
         let second = fs::read_to_string(&path).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn third_party_provider_writes_base_model_name_and_inline_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXISTING).unwrap();
+
+        write_provider(
+            &path,
+            "sk-y5rZaH9e",
+            "https://api.iter-loop.com",
+            "gpt-5.6-sol",
+            "IterLoop API",
+        )
+        .unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+
+        assert_eq!(document["model"].as_str(), Some("gpt-5.6-sol"));
+        assert_eq!(document["model_provider"].as_str(), Some(PROVIDER_ID));
+        let provider = &document["model_providers"][PROVIDER_ID];
+        assert_eq!(provider["name"].as_str(), Some("IterLoop API"));
+        assert_eq!(
+            provider["base_url"].as_str(),
+            Some("https://api.iter-loop.com/v1")
+        );
+        assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+        assert_eq!(provider["supports_websockets"].as_bool(), Some(false));
+        assert!(provider.get("requires_openai_auth").is_none());
+        assert_eq!(
+            provider["experimental_bearer_token"].as_str(),
+            Some("sk-y5rZaH9e")
+        );
+        // Existing user config preserved.
+        assert_eq!(
+            document["projects"]["/Users/jason/work"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        // The written base URL normalizes back to the host root.
+        assert_eq!(
+            crate::remotecfg::normalize_base_url(provider["base_url"].as_str().unwrap()),
+            "https://api.iter-loop.com"
+        );
+    }
+
+    #[test]
+    fn third_party_base_url_gets_single_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Caller passes host-root; writer appends exactly one /v1.
+        write_provider(&path, "sk-x", "https://api.example.com", "m", "Example").unwrap();
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(
+            document["model_providers"][PROVIDER_ID]["base_url"].as_str(),
+            Some("https://api.example.com/v1")
+        );
     }
 
     #[test]
@@ -388,5 +493,48 @@ shell_tool = true
         let report = set_root_key(&path, "model_reasoning_effort", None).unwrap();
         assert!(report.backup_path.is_none());
         assert!(!path.exists(), "must not conjure config.toml just to remove a key");
+    }
+
+    // End-to-end against a real provider hand-out: parse the README named by
+    // KB_E2E_README, then write the parsed provider to a temp config.toml.
+    // Skipped (trivially passes) when the env var is unset, so CI never
+    // depends on a local file.
+    #[test]
+    fn e2e_readme_paste_produces_working_config() {
+        let Some(readme_path) = std::env::var_os("KB_E2E_README") else {
+            return;
+        };
+        let raw = fs::read_to_string(readme_path).unwrap();
+        let extraction = crate::keyparse::extract_key(&raw);
+        let key = extraction.key.expect("key found in README");
+        let bundle = extraction.bundle;
+        let base = bundle.base_url.expect("base URL found in README");
+        let model = bundle.default_model.expect("default model found in README");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_provider(
+            &path,
+            &key,
+            &base,
+            &model,
+            bundle.provider_name.as_deref().unwrap_or("Provider"),
+        )
+        .unwrap();
+
+        let document: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let provider = &document["model_providers"][PROVIDER_ID];
+        assert_eq!(document["model"].as_str(), Some(model.as_str()));
+        assert_eq!(document["model_provider"].as_str(), Some(PROVIDER_ID));
+        assert_eq!(
+            provider["base_url"].as_str(),
+            Some(format!("{base}/v1").as_str())
+        );
+        assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+        assert_eq!(
+            provider["experimental_bearer_token"].as_str(),
+            Some(key.as_str())
+        );
+        eprintln!("e2e config written:\n{}", fs::read_to_string(&path).unwrap());
     }
 }

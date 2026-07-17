@@ -6,11 +6,18 @@ export interface Candidate {
   confidence: number;
 }
 
+export interface ProviderBundle {
+  baseUrl: string | null;
+  defaultModel: string | null;
+  providerName: string | null;
+}
+
 export interface KeyExtraction {
   key: string | null;
   kind: KeyKind | null;
   confidence: number;
   candidates: Candidate[];
+  bundle: ProviderBundle;
 }
 
 export interface RemoteConfig {
@@ -66,7 +73,8 @@ export interface ValidateResult {
 }
 
 export interface SetupReport {
-  claude: WriteReport;
+  claude: WriteReport | null;
   codex: WriteReport;
   validation: ValidateResult | null;
+  providerName: string | null;
 }

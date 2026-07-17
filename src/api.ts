@@ -4,6 +4,7 @@ import type {
   AdvancedState,
   AppSnapshot,
   KeyExtraction,
+  ProviderBundle,
   SetupReport,
   ValidateResult,
 } from "./types";
@@ -50,14 +51,21 @@ const previewSnapshot: AppSnapshot = {
 
 function previewParse(text: string): KeyExtraction {
   const match = text.match(/sk-[A-Za-z0-9_-]{8,}/);
+  const url = text.match(/https:\/\/[^\s"'`<>)\]]+/);
+  const bundle = {
+    baseUrl: url ? url[0].replace(/\/(v1|v1\/.*)?$/, "") : null,
+    defaultModel: null,
+    providerName: null,
+  };
   return match
     ? {
         key: match[0],
         kind: "cpa_relay",
         confidence: 0.98,
         candidates: [{ value: match[0], kind: "cpa_relay", confidence: 0.98 }],
+        bundle,
       }
-    : { key: null, kind: null, confidence: 0, candidates: [] };
+    : { key: null, kind: null, confidence: 0, candidates: [], bundle };
 }
 
 export const api = {
@@ -65,7 +73,15 @@ export const api = {
     inTauri ? invoke<KeyExtraction>("parse_key", { text }) : Promise.resolve(previewParse(text)),
   snapshot: () =>
     inTauri ? invoke<AppSnapshot>("get_snapshot") : Promise.resolve(previewSnapshot),
-  setupTools: (key: string) => invoke<SetupReport>("setup_tools", { key }),
+  setupTools: (key: string, bundle?: ProviderBundle) =>
+    invoke<SetupReport>("setup_tools", {
+      args: {
+        key,
+        baseUrl: bundle?.baseUrl ?? null,
+        model: bundle?.defaultModel ?? null,
+        providerName: bundle?.providerName ?? null,
+      },
+    }),
   validateCurrentKey: () => invoke<ValidateResult>("validate_current_key"),
   revertTool: (tool: string) => invoke<string>("revert_tool", { tool }),
   removeKey: () => invoke<void>("remove_key"),

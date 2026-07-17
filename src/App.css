@@ -166,6 +166,13 @@ button:disabled { opacity: .45; cursor: default; }
 .chip.none { border-style: dashed; font-family: inherit; }
 .chip svg { color: var(--accent); }
 
+.provider-hint {
+  margin: -4px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  text-align: center;
+}
+
 .cta {
   min-width: 180px;
   height: 46px;

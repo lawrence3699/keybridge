@@ -36,7 +36,8 @@ type Strings = Record<
   | "advanced" | "advHideAttribution" | "advTeammates" | "advToolSearch"
   | "advMaxThinking" | "advDisableAutoUpdate"
   | "advHideAttributionTip" | "advTeammatesTip" | "advToolSearchTip"
-  | "advMaxThinkingTip" | "advDisableAutoUpdateTip",
+  | "advMaxThinkingTip" | "advDisableAutoUpdateTip"
+  | "detectedProvider" | "codexOnlyNote",
   string
 >;
 
@@ -89,6 +90,8 @@ const STRINGS: Record<Lang, Strings> = {
     advToolSearchTip: "启用 MCP 工具按需搜索；走中转时默认关闭，开它才生效",
     advMaxThinkingTip: "把思考强度固定到最高档 xhigh（同时应用到 Codex）",
     advDisableAutoUpdateTip: "关闭 Claude Code 与 Codex 的自动升级检查",
+    detectedProvider: "已识别第三方",
+    codexOnlyNote: "第三方接口，仅配置 Codex",
   },
   en: {
     paste: "Paste API Key",
@@ -138,6 +141,8 @@ const STRINGS: Record<Lang, Strings> = {
     advToolSearchTip: "Enable on-demand MCP tool search (off by default via a relay)",
     advMaxThinkingTip: "Pin reasoning effort to the highest tier, xhigh (also applied to Codex)",
     advDisableAutoUpdateTip: "Stop Claude Code and Codex from auto-checking for updates",
+    detectedProvider: "Third-party provider",
+    codexOnlyNote: "Third-party API — Codex only",
   },
 };
 
@@ -273,10 +278,10 @@ function App() {
     if (!selectedKey || busy) return;
     setBusy(true);
     try {
-      const result = await api.setupTools(selectedKey);
+      const result = await api.setupTools(selectedKey, extraction?.bundle);
       setReport(result);
       setValidation(result.validation);
-      if (result.claude.recreated || result.codex.recreated) {
+      if (result.claude?.recreated || result.codex.recreated) {
         notify({ tone: "info", message: t.recreatedNotice });
       }
       setRaw("");
@@ -419,6 +424,9 @@ function PasteStage({
   const shorten = (value: string) =>
     value.length > 26 ? `${value.slice(0, 14)}…${value.slice(-6)}` : value;
 
+  const bundle = extraction?.bundle;
+  const providerHost = bundle?.baseUrl?.replace(/^https:\/\//, "");
+
   return (
     <div className="paste-stage">
       <img className="mark" src="/keybridge-mark.svg" alt="" />
@@ -466,6 +474,12 @@ function PasteStage({
         )}
       </div>
 
+      {selectedKey && providerHost && (
+        <p className="provider-hint" title={t.codexOnlyNote}>
+          {t.detectedProvider} · {bundle?.providerName ?? providerHost} · {providerHost}
+        </p>
+      )}
+
       <button className="cta" disabled={!selectedKey || busy} onClick={onSetup}>
         {busy ? <LoaderCircle className="spin" size={17} /> : <KeyRound size={16} />}
         {busy ? t.working : t.setup}
@@ -507,7 +521,12 @@ function DoneStage({
           : { dot: "", text: t.offline };
 
   const subLabel = (tool: { id: string; configured: boolean; installed: boolean }) => {
-    if (!tool.configured) return tool.installed ? "" : t.notInstalled;
+    if (!tool.configured) {
+      // Fresh third-party setup: explain why Claude Code was skipped.
+      if (tool.id === "claude" && report && report.claude === null) return t.codexOnlyNote;
+      return tool.installed ? "" : t.notInstalled;
+    }
+    if (tool.id === "codex" && report?.providerName) return report.providerName;
     const written = report?.[tool.id as "claude" | "codex"];
     if (written?.backupPath) return t.backedUp;
     return t.configured;

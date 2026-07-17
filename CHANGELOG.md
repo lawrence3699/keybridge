@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 - 2026-07-17
+
+- Third-party provider mode: paste any provider hand-out (README, config.toml, or key + base URL) and KeyBridge detects the API base, default model, and provider name, then configures Codex against that provider — key inlined via `experimental_bearer_token`, no environment variables, no terminal restart.
+- Automatic routing: a pasted base URL that isn't the relay switches to third-party mode (Codex only — OpenAI-Responses providers can't serve Claude Code's Anthropic API); a bare relay key keeps the existing both-tools flow unchanged.
+- Paste screen shows a "third-party detected" hint with the provider name and host; the done screen labels the Codex row with the provider and explains why Claude Code was skipped.
+- Key validation now targets whichever endpoint Codex is actually configured against.
+- Parser hardening: prefers labelled base URLs, strips endpoint suffixes (`/v1/models` etc.), rejects console/dashboard/installer URLs, https only; short console passwords are never mistaken for keys.
+
 ## 0.3.0 - 2026-07-16
 
 - Added an "Advanced" section in Settings with five power-user toggles that write Claude Code / Codex config directly: hide AI attribution, Teammates mode, enable Tool Search, max thinking effort, disable auto-update.

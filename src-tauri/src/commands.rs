@@ -28,9 +28,24 @@ pub struct AppSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupReport {
-    pub claude: WriteReport,
+    /// None in third-party mode — an OpenAI-compatible provider only
+    /// configures Codex, not Claude Code.
+    pub claude: Option<WriteReport>,
     pub codex: WriteReport,
     pub validation: Option<ValidateResult>,
+    pub provider_name: Option<String>,
+}
+
+/// Setup input. A serde struct (camelCase) keeps the JS↔Rust arg mapping
+/// explicit rather than relying on IPC name conversion.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupArgs {
+    pub key: String,
+    /// Host-root base URL parsed from the paste; present → third-party mode.
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub provider_name: Option<String>,
 }
 
 #[tauri::command]
@@ -85,27 +100,55 @@ pub async fn set_relay_override(url: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// The one-click flow: keychain → Claude Code → Codex → best-effort validate.
+/// The one-click flow. Two modes:
+/// - Third-party: a non-relay base URL was pasted → configure Codex only
+///   (an OpenAI-compatible provider can't serve Claude Code's Anthropic API).
+/// - Relay (default): configure both Claude Code and Codex against the relay.
 #[tauri::command]
-pub async fn setup_tools(key: String) -> Result<SetupReport> {
-    let key = key.trim().to_string();
+pub async fn setup_tools(args: SetupArgs) -> Result<SetupReport> {
+    let key = args.key.trim().to_string();
     if key.is_empty() {
         return Err(KeyBridgeError::Message("未识别到 Key".to_string()));
     }
     let config = remotecfg::effective_config().await;
-
     credentials::set(&key)?;
-    let claude_report = claude::configure(&key, &config)?;
-    let codex_report = codex::configure(&key, &config)?;
-    let validation = validate::validate_key(&key, &config.relay_base_url)
-        .await
-        .ok();
 
-    Ok(SetupReport {
-        claude: claude_report,
-        codex: codex_report,
-        validation,
-    })
+    let third_party = args
+        .base_url
+        .as_deref()
+        .map(remotecfg::normalize_base_url)
+        .filter(|base| !base.is_empty() && *base != config.relay_base_url);
+
+    if let Some(base) = third_party {
+        let model = args
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| config.codex_model.clone());
+        let name = args
+            .provider_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "KeyBridge".to_string());
+        let codex_report = codex::configure_provider(&key, &base, &model, &name)?;
+        let validation = validate::validate_key(&key, &base).await.ok();
+        Ok(SetupReport {
+            claude: None,
+            codex: codex_report,
+            validation,
+            provider_name: Some(name),
+        })
+    } else {
+        let claude_report = claude::configure(&key, &config)?;
+        let codex_report = codex::configure(&key, &config)?;
+        let validation = validate::validate_key(&key, &config.relay_base_url).await.ok();
+        Ok(SetupReport {
+            claude: Some(claude_report),
+            codex: codex_report,
+            validation,
+            provider_name: None,
+        })
+    }
 }
 
 #[tauri::command]
@@ -113,7 +156,12 @@ pub async fn validate_current_key() -> Result<ValidateResult> {
     let secret =
         credentials::get()?.ok_or_else(|| KeyBridgeError::Message("尚未保存 Key".to_string()))?;
     let config = remotecfg::effective_config().await;
-    validate::validate_key(&secret, &config.relay_base_url).await
+    // Validate against the endpoint Codex is actually pointed at: a third-party
+    // provider base if configured, otherwise the relay.
+    let base = codex::configured_base_url()
+        .filter(|base| *base != config.relay_base_url)
+        .unwrap_or(config.relay_base_url);
+    validate::validate_key(&secret, &base).await
 }
 
 /// Restore the pre-KeyBridge backup; on a fresh install (no backup exists)

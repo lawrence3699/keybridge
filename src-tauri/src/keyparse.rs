@@ -1,3 +1,4 @@
+use crate::remotecfg::normalize_base_url;
 use regex::Regex;
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -39,6 +40,17 @@ pub struct Candidate {
     pub confidence: f32,
 }
 
+/// A third-party OpenAI-compatible provider inferred from pasted text
+/// (base URL, default model, display name). Empty for a bare relay key.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBundle {
+    /// Host-root, no `/v1` — normalized like the relay base URL.
+    pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub provider_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyExtraction {
@@ -46,6 +58,7 @@ pub struct KeyExtraction {
     pub kind: Option<KeyKind>,
     pub confidence: f32,
     pub candidates: Vec<Candidate>,
+    pub bundle: ProviderBundle,
 }
 
 fn regexes() -> &'static [(KeyKind, Regex)] {
@@ -225,19 +238,139 @@ pub fn extract_key(raw: &str) -> KeyExtraction {
             .then(b.value.len().cmp(&a.value.len()))
     });
 
+    let bundle = extract_bundle(&normalized);
     match candidates.first().cloned() {
         Some(top) => KeyExtraction {
             key: Some(top.value),
             kind: Some(top.kind),
             confidence: top.confidence,
             candidates,
+            bundle,
         },
         None => KeyExtraction {
             key: None,
             kind: None,
             confidence: 0.0,
             candidates,
+            bundle,
         },
+    }
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    Some(rest.split(['/', '?', '#']).next().unwrap_or(rest))
+}
+
+/// Trim trailing punctuation/quotes and a known OpenAI endpoint suffix so a
+/// pasted `.../v1/models` or `.../v1/responses` reduces to the API base.
+fn strip_endpoint(url: &str) -> String {
+    let mut u = url
+        .trim_end_matches(['/', '.', ',', ')', ']', '`', '"', '\''])
+        .to_string();
+    for suffix in ["/models", "/responses", "/chat/completions", "/messages"] {
+        if let Some(stripped) = u.strip_suffix(suffix) {
+            u = stripped.to_string();
+            break;
+        }
+    }
+    u
+}
+
+/// Pick the provider API base URL from arbitrary pasted text. Prefers a URL
+/// right after a "base url" label, then `api.`/`/v1` hosts; rejects console/
+/// dashboard hosts and installer-script URLs; https only.
+fn extract_base_url(text: &str) -> Option<String> {
+    let mut best: Option<(i32, String)> = None;
+    for m in url_regex().find_iter(text) {
+        let raw = m.as_str();
+        let cleaned = strip_endpoint(raw);
+        if !cleaned.starts_with("https://") {
+            continue; // https only — no http downgrade
+        }
+        let host = url_host(&cleaned).unwrap_or_default();
+        if host.is_empty()
+            || host.starts_with("console.")
+            || host.starts_with("dashboard.")
+            || host.starts_with("www.")
+            || matches!(host, "chatgpt.com" | "github.com" | "raw.githubusercontent.com")
+        {
+            continue;
+        }
+        let lower_raw = raw.to_ascii_lowercase();
+        if lower_raw.ends_with(".ps1") || lower_raw.ends_with(".sh") || lower_raw.ends_with(".json")
+        {
+            continue; // installer / data files, not an API base
+        }
+
+        let mut score = 0;
+        // Label within the ~60 chars before this URL (ASCII-only fold keeps
+        // byte offsets stable through Chinese text).
+        let prefix = &text[..m.start()];
+        let window_start = prefix
+            .char_indices()
+            .rev()
+            .nth(59)
+            .map_or(0, |(i, _)| i);
+        let recent = prefix[window_start..].to_ascii_lowercase();
+        if recent.contains("base url")
+            || recent.contains("base_url")
+            || recent.contains("api base")
+            || recent.contains("baseurl")
+        {
+            score += 100;
+        }
+        if host.starts_with("api.") {
+            score += 20;
+        }
+        if raw.contains("/v1") {
+            score += 10;
+        }
+
+        if score > 0 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, normalize_base_url(&cleaned)));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn model_label_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:默认模型|default\s*model|^\s*model\s*=)\s*[:=：]?\s*[`"']?([A-Za-z0-9][A-Za-z0-9._\-]{1,60})"#,
+        )
+        .unwrap()
+    })
+}
+
+fn provider_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?im)^\s*name\s*=\s*"([^"]+)""#).unwrap())
+}
+
+fn extract_bundle(text: &str) -> ProviderBundle {
+    let base_url = extract_base_url(text);
+    let default_model = model_label_regex()
+        .captures_iter(text)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .find(|value| value.chars().any(|ch| ch.is_ascii_alphabetic()));
+    // Prefer a config.toml-style `name = "..."`, else derive from the host.
+    let provider_name = provider_name_regex()
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .or_else(|| {
+            base_url
+                .as_deref()
+                .and_then(url_host)
+                .map(|host| host.strip_prefix("api.").unwrap_or(host).to_string())
+        });
+    ProviderBundle {
+        base_url,
+        default_model,
+        provider_name,
     }
 }
 
@@ -348,5 +481,81 @@ mod tests {
     fn zero_width_characters_removed() {
         let result = extract_key("sk-cpa-abc\u{200b}123def456");
         assert_eq!(result.key.as_deref(), Some("sk-cpa-abc123def456"));
+    }
+
+    // A trimmed IterLoop-style bundle: the key, the API base (labelled and in
+    // backticks), a console URL and an installer URL to reject, a temp
+    // password that must not be read as a key, and a default model.
+    const ITERLOOP_README: &str = "# IterLoop Windows Codex 配置与凭据\n\
+        - API Base URL：`https://api.iter-loop.com/v1`\n\
+        - 默认模型：`gpt-5.6-sol`\n\
+        ## API Key\n`sk-y5rZaH9e6LgJ7HhbzKLRms8AaiDY0WJYyj89dcpj59dyQeU4`\n\
+        ## 控制台临时密码\n`w0kTVBNwCue0I1E2`\n\
+        控制台：https://console.iter-loop.com\n\
+        安装：irm https://chatgpt.com/codex/install.ps1 | iex\n\
+        列表：https://api.iter-loop.com/v1/models\n";
+
+    #[test]
+    fn bundle_extracts_iterloop_base_and_model() {
+        let result = extract_key(ITERLOOP_README);
+        assert_eq!(
+            result.bundle.base_url.as_deref(),
+            Some("https://api.iter-loop.com")
+        );
+        assert_eq!(result.bundle.default_model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(
+            result.bundle.provider_name.as_deref(),
+            Some("iter-loop.com")
+        );
+    }
+
+    #[test]
+    fn bundle_key_is_the_sk_not_the_password() {
+        let result = extract_key(ITERLOOP_README);
+        assert_eq!(
+            result.key.as_deref(),
+            Some("sk-y5rZaH9e6LgJ7HhbzKLRms8AaiDY0WJYyj89dcpj59dyQeU4")
+        );
+        assert_eq!(result.kind, Some(KeyKind::OpenAiLike));
+    }
+
+    #[test]
+    fn bundle_rejects_console_and_installer_urls() {
+        // Only console + installer URLs, no labelled/api base → no base.
+        let result = extract_key(
+            "console：https://console.iter-loop.com\n安装 https://chatgpt.com/codex/install.ps1",
+        );
+        assert!(result.bundle.base_url.is_none());
+    }
+
+    #[test]
+    fn bare_relay_key_has_no_bundle() {
+        let result = extract_key("sk-cpa-abc123def456");
+        assert!(result.bundle.base_url.is_none());
+        assert!(result.bundle.default_model.is_none());
+    }
+
+    #[test]
+    fn bundle_reads_config_toml_name_and_model() {
+        let toml = "model = \"gpt-5.6-sol\"\n\
+            [model_providers.iterloop]\n\
+            name = \"IterLoop API\"\n\
+            base_url = \"https://api.iter-loop.com/v1\"\n";
+        let result = extract_key(toml);
+        assert_eq!(
+            result.bundle.base_url.as_deref(),
+            Some("https://api.iter-loop.com")
+        );
+        assert_eq!(result.bundle.default_model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(result.bundle.provider_name.as_deref(), Some("IterLoop API"));
+    }
+
+    #[test]
+    fn bundle_strips_endpoint_suffix_when_only_models_url() {
+        let result = extract_key("api base https://api.example.com/v1/models");
+        assert_eq!(
+            result.bundle.base_url.as_deref(),
+            Some("https://api.example.com")
+        );
     }
 }
